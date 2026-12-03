@@ -84,7 +84,7 @@ export async function pushCloud(ws, snap, baseVersion, device) {
         .insert({ id: ws, state: snap, version: 1, device, updated_at });
       if (!error) return { ok: true, version: 1 };
       if (error.code === "23505") return await conflictWith(ws); // someone created it first
-      return { ok: false };
+      return { ok: false, error: error.message };
     }
     const { data, error } = await supabase
       .from("workspaces")
@@ -92,11 +92,21 @@ export async function pushCloud(ws, snap, baseVersion, device) {
       .eq("id", ws)
       .eq("version", baseVersion) // succeeds only if the cloud still has the version we know
       .select("version");
-    if (error) return { ok: false };
+    if (error) return { ok: false, error: error.message };
     if (data && data.length === 1) return { ok: true, version: baseVersion + 1 };
-    return await conflictWith(ws); // 0 rows changed: another device saved in between
-  } catch {
-    return { ok: false };
+    // 0 rows changed: either another device saved in between, or the cloud copy was deleted
+    const cloud = await fetchCloud(ws);
+    if (cloud) return { ok: false, conflict: true, cloud };
+    const check = await supabase.from("workspaces").select("id").eq("id", ws).maybeSingle();
+    if (!check.error && !check.data) {
+      // the row is gone (for example someone cleaned the database): create it again from this device
+      const again = await supabase.from("workspaces").insert({ id: ws, state: snap, version: 1, device, updated_at });
+      if (!again.error) return { ok: true, version: 1, recreated: true };
+      return { ok: false, error: again.error.message };
+    }
+    return { ok: false, error: check.error ? check.error.message : "could not read the cloud copy" };
+  } catch (e) {
+    return { ok: false, error: e && e.message ? e.message : "network error" };
   }
 }
 

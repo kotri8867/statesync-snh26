@@ -292,13 +292,13 @@ export default function App() {
           setLastSync(Date.now());
           if (rev.current === startRev) dirty.current = false;
           setStatus("saved");
-          log(`Saved to the cloud (version ${res.version})`, "ok");
+          log(res.recreated ? "The cloud copy was missing, so it was created again from this device" : `Saved to the cloud (version ${res.version})`, "ok");
         } else if (res.conflict) {
           handleRemote(res.cloud, snap);
           break;
         } else {
           setStatus("error");
-          log("Could not reach the cloud. Your work is safe on this device.", "warn");
+          log(`Could not save to the cloud${res.error ? ` (${res.error})` : ""}. Your work is safe on this device. Trying again soon.`, "warn");
           break;
         }
       } while (again.current);
@@ -413,6 +413,13 @@ export default function App() {
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, [ws, log, say]);
+
+  // if saving failed, try again every 8 seconds until it works (a short network problem fixes itself)
+  useEffect(() => {
+    if (status !== "error" || !online || phase !== "app") return;
+    const t = setTimeout(() => syncRef.current(), 8000);
+    return () => clearTimeout(t);
+  }, [status, online, phase]);
 
   // live "devices here now" (only while online)
   useEffect(() => {
