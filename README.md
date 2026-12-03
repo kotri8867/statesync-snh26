@@ -4,7 +4,7 @@
 
 Built for the SpectoV National Hackathon SNH'26, problem **SNH-WD-01: StateSync Web, Websites That Resume Themselves**.
 
-- Live demo: _add your Vercel link here_
+- Live demo: https://statesync-snh26.vercel.app
 - Demo video: _add your video link here_
 - Author: _your name_ (individual participant)
 
