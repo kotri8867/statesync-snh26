@@ -1,491 +1,784 @@
-import { useEffect, useRef, useState } from "react";
-import { supabase } from "./supabase";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  describeChanges,
+  describeResume,
+  initialState,
+  makeAway,
+  makeWidget,
+  merge3,
+  normalize,
+  resolveConflicts,
+  sameContent,
+  sameState,
+  STAGES,
+} from "./state";
+import {
+  baseKey,
+  fetchCloud,
+  getDevice,
+  getWorkspace,
+  joinPresence,
+  localKey,
+  pushCloud,
+  readJSON,
+  setWorkspace,
+  shareLink,
+  simulateOtherDevice,
+  subscribe,
+  writeJSON,
+} from "./cloud";
+import { addCheckpoint, loadHistory } from "./history";
+import { WidgetCard } from "./widgets";
+import { AccessPanel, DemoPanel, HistoryPanel, Inspector, Scratchpad, SyncPanel, hueOf, initialsOf } from "./panels";
+import { CommandPalette } from "./palette";
+import { Checklist, ConflictScreen, PublishWizard, ThreadNav, WelcomeScreen } from "./screens";
 
-// ---------- what we store ----------
-const empty = { step: 1, name: "", email: "", skills: "", why: "" };
-const FIELDS = ["step", "name", "email", "skills", "why"];
-const LABELS = { name: "Full name", email: "Email", skills: "Skills", why: "Why should we hire you?" };
-const STEP_NAMES = ["Your details", "Skills & motivation", "Review"];
-
-const WS_KEY = "statesync-workspace"; // which workspace this browser uses
-const DEVICE_KEY = "statesync-device"; // a name for this browser/device
-const localKey = (ws) => `statesync-local:${ws}`; // newest work on THIS device
-const baseKey = (ws) => `statesync-base:${ws}`; // last copy both sides agreed on
-
-// ---------- small helpers ----------
+const DEVICE = getDevice();
+const PREFS_KEY = "ss2-prefs";
+const TABS = [
+  ["inspector", "Edit"],
+  ["scratch", "Calc"],
+  ["sync", "Sync"],
+  ["history", "History"],
+  ["demo", "Demo"],
+  ["access", "Access"],
+];
+const ADD_TYPES = [
+  ["kpi", "KPI card"],
+  ["bar", "Bar chart"],
+  ["line", "Line chart"],
+  ["table", "Table"],
+  ["note", "Note"],
+];
 const randomCode = (n) => Math.random().toString(36).slice(2, 2 + n).toUpperCase();
 
-function readJSON(key) {
+// ---- crash detection: was this browser tab closed unexpectedly last time? (runs once per page load) ----
+const RECOVERED = (() => {
   try {
-    return JSON.parse(localStorage.getItem(key));
+    const booted = sessionStorage.getItem("ss2-booted");
+    const clean = sessionStorage.getItem("ss2-clean");
+    sessionStorage.setItem("ss2-booted", "1");
+    sessionStorage.removeItem("ss2-clean");
+    return !!booted && !clean;
   } catch {
-    return null;
+    return false;
   }
-}
-const writeJSON = (key, value) => localStorage.setItem(key, JSON.stringify(value));
-
-function getDeviceName() {
-  let d = localStorage.getItem(DEVICE_KEY);
-  if (!d) {
-    d = "Device-" + randomCode(4);
-    localStorage.setItem(DEVICE_KEY, d);
-  }
-  return d;
-}
-
-function getWorkspace() {
-  let w = localStorage.getItem(WS_KEY);
-  if (!w) {
-    w = randomCode(6);
-    localStorage.setItem(WS_KEY, w);
-  }
-  return w;
-}
-
-const DEVICE = getDeviceName();
-const get = (obj, f) => obj?.[f] ?? empty[f];
-const same = (a, b) => FIELDS.every((f) => get(a, f) === get(b, f));
-const timeOf = (ms) => new Date(ms).toLocaleTimeString();
-
-// ---------- the heart of conflict handling: a 3-way merge ----------
-// local = this device, cloud = the other side, base = the last copy both agreed on.
-// For every field:
-//   - only one side changed it since base  -> take that side (no problem)
-//   - both changed it to different values  -> CONFLICT, ask the user
-function merge3(local, cloud, base) {
-  const merged = {};
-  const conflicts = [];
-  for (const f of FIELDS) {
-    const l = get(local, f);
-    const c = get(cloud, f);
-    const b = get(base, f);
-    if (l === c) merged[f] = l;
-    else if (l === b) merged[f] = c;
-    else if (c === b) merged[f] = l;
-    else if (f === "step") merged[f] = local.updatedAt >= cloud.updatedAt ? l : c; // navigation: newest wins
-    else {
-      conflicts.push({ field: f, mine: l, theirs: c });
-      merged[f] = l;
-    }
-  }
-  return { merged, conflicts };
-}
-
-// ---------- talking to the cloud ----------
-async function fetchCloud(ws) {
+})();
+window.addEventListener("pagehide", () => {
   try {
-    const { data, error } = await supabase
-      .from("workspaces")
-      .select("state, device, version")
-      .eq("id", ws)
-      .maybeSingle();
-    if (error || !data) return null;
-    return { snap: data.state, device: data.device, version: data.version };
+    sessionStorage.setItem("ss2-clean", "1");
   } catch {
-    return null; // offline or network error
+    /* ignore */
   }
-}
-
-async function conflictWith(ws) {
-  const cloud = await fetchCloud(ws);
-  return cloud ? { ok: false, conflict: true, cloud } : { ok: false };
-}
-
-// Save to the cloud ONLY if nobody else saved since our last sync (version check).
-async function pushCloud(ws, snap, baseVersion) {
-  const updated_at = new Date(snap.updatedAt).toISOString();
+});
+window.addEventListener("pageshow", () => {
   try {
-    if (baseVersion == null) {
-      // first ever save of this workspace
-      const { error } = await supabase
-        .from("workspaces")
-        .insert({ id: ws, state: snap, version: 1, device: DEVICE, updated_at });
-      if (!error) return { ok: true, version: 1 };
-      if (error.code === "23505") return await conflictWith(ws); // someone created it first
-      return { ok: false };
-    }
-    const { data, error } = await supabase
-      .from("workspaces")
-      .update({ state: snap, version: baseVersion + 1, device: DEVICE, updated_at })
-      .eq("id", ws)
-      .eq("version", baseVersion) // only succeeds if the cloud still has the version we know
-      .select("version");
-    if (error) return { ok: false };
-    if (data && data.length === 1) return { ok: true, version: baseVersion + 1 };
-    return await conflictWith(ws); // 0 rows changed: another device saved in between
+    sessionStorage.removeItem("ss2-clean");
   } catch {
-    return { ok: false };
+    /* ignore */
   }
+});
+
+function loadPrefs() {
+  const saved = readJSON(PREFS_KEY) || {};
+  const prefersStill = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return { theme: "night", contrast: false, large: false, still: prefersStill, ...saved };
 }
 
-// ---------- the app ----------
 export default function App() {
   const [ws, setWs] = useState(getWorkspace);
-  const [data, setData] = useState(empty);
-  const [phase, setPhase] = useState("loading"); // loading | welcome | conflict | form
+  const [phase, setPhase] = useState("loading"); // loading | welcome | conflict | app
+  const [data, setData] = useState(initialState);
   const [found, setFound] = useState(null);
   const [conflict, setConflict] = useState(null);
   const [choices, setChoices] = useState({});
-  const [online, setOnline] = useState(navigator.onLine);
+  const [realOnline, setRealOnline] = useState(navigator.onLine);
+  const [simOffline, setSimOffline] = useState(false);
   const [status, setStatus] = useState("saved"); // saved | saving | pending | error
-  const [codeInput, setCodeInput] = useState("");
-  const [notice, setNotice] = useState("");
+  const [baseInfo, setBaseInfo] = useState(null);
+  const [lastSync, setLastSync] = useState(null);
+  const [events, setEvents] = useState([]);
+  const [channel, setChannel] = useState("connecting");
+  const [toast, setToast] = useState(null);
+  const [prefs, setPrefs] = useState(loadPrefs);
+  const [wsInput, setWsInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [crashNow, setCrashNow] = useState(false);
+  const [points, setPoints] = useState(() => loadHistory(getWorkspace()));
+  const [peers, setPeers] = useState([]);
+  const [palette, setPalette] = useState(false);
+  const presence = useRef(null);
 
-  const latest = useRef(null); // newest snapshot of this device
-  const timer = useRef(null);
-  const noticeTimer = useRef(null);
-  const pushing = useRef(false);
-  const dirty = useRef(false);
+  const online = realOnline && !simOffline;
+  const cur = useRef(data); // always the newest state
+  cur.current = data;
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
+  const timer = useRef(null);
+  const toastTimer = useRef(null);
+  const pushing = useRef(false);
+  const again = useRef(false);
+  const dirty = useRef(false); // "something changed that the cloud has not seen yet"
+  const rev = useRef(0); // counts edits, so we never forget an edit made during a save
 
-  const showNotice = (text) => {
-    setNotice(text);
-    clearTimeout(noticeTimer.current);
-    noticeTimer.current = setTimeout(() => setNotice(""), 4000);
+  const can = data.role === "editor";
+
+  // ---------- small helpers ----------
+  const log = useCallback((text, kind = "info") => setEvents((e) => [{ t: Date.now(), text, kind }, ...e].slice(0, 40)), []);
+  const say = useCallback((text, action) => {
+    setToast({ text, action });
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(null), action ? 8000 : 4500);
+  }, []);
+  // a restore point: a full copy of the state you can jump back to from the History tab
+  const checkpoint = useCallback(
+    (label, snap, force = false) => setPoints(addCheckpoint(ws, label, snap || cur.current, DEVICE, force)),
+    [ws]
+  );
+  const setBase = useCallback(
+    (b) => {
+      writeJSON(baseKey(ws), b);
+      setBaseInfo(b);
+    },
+    [ws]
+  );
+
+  // every user edit goes through here: it stamps the time and marks "needs saving"
+  const edit = useCallback((fn) => {
+    rev.current++;
+    dirty.current = true;
+    setData((d) => ({ ...d, ...fn(d), updatedAt: Date.now() }));
+  }, []);
+  const patch = useCallback((p) => edit(() => p), [edit]);
+  const patchWidget = useCallback(
+    (id, p) => edit((d) => ({ widgets: d.widgets.map((w) => (w.id === id ? { ...w, ...p } : w)) })),
+    [edit]
+  );
+
+  useEffect(() => setPoints(loadHistory(ws)), [ws]);
+
+  // ---------- 1) page load: find saved work on this device and in the cloud ----------
+  useEffect(() => {
+    if (location.search.includes("ws=")) history.replaceState(null, "", location.pathname);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    setPhase("loading");
+    setConflict(null);
+    dirty.current = false;
+    (async () => {
+      const localRaw = readJSON(localKey(ws));
+      const local = localRaw ? normalize(localRaw) : null;
+      const base = readJSON(baseKey(ws));
+      setBaseInfo(base);
+      const cloud = onlineRef.current ? await fetchCloud(ws) : null;
+      if (cancelled) return;
+
+      if (!local && !cloud) {
+        setData({ ...initialState(), updatedAt: Date.now() });
+        dirty.current = true;
+        setPhase("app");
+        log("Started a new workspace", "ok");
+        return;
+      }
+      if (!cloud) {
+        setFound({ state: local, from: "this device", cloud: null, base: base?.snap, away: makeAway(local, null, base) });
+        setPhase("welcome");
+        log(onlineRef.current ? "Cloud copy not found, using this device" : "Offline, using the copy on this device", "warn");
+        return;
+      }
+      if (!local) {
+        setFound({ state: cloud.snap, from: `the cloud (saved on ${cloud.device})`, cloud, base: cloud.snap, away: makeAway(null, cloud, base) });
+        setPhase("welcome");
+        log(`Found work saved on ${cloud.device}`, "ok");
+        return;
+      }
+      const result = merge3(local, cloud.snap, base?.snap);
+      if (result.conflicts.length) {
+        setConflict({ result, cloud, local });
+        setChoices({});
+        setPhase("conflict");
+        log(`Conflict with ${cloud.device}: ${result.conflicts.length} item(s) need a choice`, "warn");
+        return;
+      }
+      const st = result.state;
+      let from = "this device and the cloud (merged)";
+      if (sameState(st, local) && sameState(st, cloud.snap)) from = "this device and the cloud";
+      else if (sameState(st, local)) from = "this device";
+      else if (sameState(st, cloud.snap)) from = `the cloud (saved on ${cloud.device})`;
+      setFound({ state: st, from, cloud, base: cloud.snap, away: makeAway(local, cloud, base) });
+      setPhase("welcome");
+      log(`Compared this device with the cloud: using ${from}`, "ok");
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [ws, log]);
+
+  const restoreScroll = (y) => {
+    setTimeout(() => window.scrollTo({ top: y || 0 }), 120);
+    setTimeout(() => window.scrollTo({ top: y || 0 }), 450);
   };
 
-  // The cloud has a newer copy than we know about: merge it in (or ask the user if it clashes).
-  function absorbCloud(cloud, local) {
+  const resume = () => {
+    if (found.cloud) setBase({ snap: found.cloud.snap, version: found.cloud.version });
+    rev.current++;
+    dirty.current = true;
+    setData({ ...found.state, updatedAt: Date.now() });
+    setPhase("app");
+    checkpoint("Resumed your work", found.state, true);
+    log(`Resumed at the ${found.state.stage} stage`, "ok");
+    say("Restored your exact state");
+    restoreScroll(found.state.scroll);
+  };
+
+  const startFresh = () => {
+    if (found.cloud) setBase({ snap: found.cloud.snap, version: found.cloud.version });
+    rev.current++;
+    dirty.current = true;
+    setData({ ...initialState(), updatedAt: Date.now() });
+    setPhase("app");
+    log("Started fresh", "info");
+  };
+
+  // ---------- 2) syncing ----------
+  // Another device saved something: merge it in, or ask the user if the same thing changed on both sides.
+  function handleRemote(cloud, local) {
     const base = readJSON(baseKey(ws));
-    const { merged, conflicts } = merge3(local, cloud.snap, base?.snap);
-    if (conflicts.length) {
-      setConflict({ items: conflicts, merged, cloud, local });
+    const result = merge3(local, cloud.snap, base?.snap, { keepLocalNav: true });
+    if (result.conflicts.length) {
+      setConflict({ result, cloud, local });
       setChoices({});
       setPhase("conflict");
-      return "conflict";
+      log(`Conflict with ${cloud.device}: ${result.conflicts.length} item(s) need a choice`, "warn");
+      say("Two versions found. Choose what to keep.");
+      return;
     }
-    writeJSON(baseKey(ws), { snap: cloud.snap, version: cloud.version });
-    setData({ ...empty, ...merged });
-    return "merged";
+    setBase({ snap: cloud.snap, version: cloud.version });
+    setLastSync(Date.now());
+    setData({ ...result.state, updatedAt: local.updatedAt });
+    const n = result.takenFromRemote.length;
+    if (n > 0) {
+      checkpoint(`Merged changes from ${cloud.device}`, result.state);
+      log(`Merged ${n} change${n > 1 ? "s" : ""} from ${cloud.device}`, "ok");
+      say(`Updated live from ${cloud.device}`);
+    }
   }
 
-  // Send the newest snapshot to the cloud. Handles conflicts if another device got there first.
   async function syncNow() {
     if (pushing.current) {
-      dirty.current = true;
+      again.current = true;
       return;
     }
     pushing.current = true;
     try {
       do {
-        dirty.current = false;
-        const snap = latest.current;
-        if (!snap) break;
+        again.current = false;
+        if (phaseRef.current !== "app" || !onlineRef.current) break;
+        const snap = cur.current;
         const base = readJSON(baseKey(ws));
-        if (base && same(snap, base.snap)) {
-          setStatus("saved"); // nothing new to send
+        if (!dirty.current && base && sameContent(snap, base.snap)) {
+          setStatus("saved");
           break;
         }
-        const res = await pushCloud(ws, snap, base ? base.version : null);
+        const startRev = rev.current;
+        setStatus("saving");
+        const res = await pushCloud(ws, snap, base ? base.version : null, DEVICE);
         if (res.ok) {
-          writeJSON(baseKey(ws), { snap, version: res.version });
+          setBase({ snap, version: res.version });
+          setLastSync(Date.now());
+          if (rev.current === startRev) dirty.current = false;
           setStatus("saved");
+          log(`Saved to the cloud (version ${res.version})`, "ok");
         } else if (res.conflict) {
-          absorbCloud(res.cloud, snap);
+          handleRemote(res.cloud, snap);
           break;
         } else {
           setStatus("error");
+          log("Could not reach the cloud. Your work is safe on this device.", "warn");
           break;
         }
-      } while (dirty.current);
+      } while (again.current);
     } finally {
       pushing.current = false;
     }
   }
 
-  // Look at the cloud: did another device save something new? (used by live updates)
+  // Did another device save something new? (called by live updates, by a slow timer, and when you come back)
   async function checkRemote() {
-    if (phaseRef.current !== "form" || !navigator.onLine || pushing.current) return;
+    if (phaseRef.current !== "app" || !onlineRef.current || pushing.current) return;
     const cloud = await fetchCloud(ws);
-    if (!cloud || phaseRef.current !== "form" || pushing.current) return;
+    if (!cloud || phaseRef.current !== "app" || pushing.current) return;
     const base = readJSON(baseKey(ws));
-    if (base && cloud.version <= base.version) return; // nothing new
-    const result = absorbCloud(cloud, latest.current || { ...data, updatedAt: Date.now() });
-    if (result === "merged") showNotice(`Updated live from ${cloud.device}`);
+    if (base && cloud.version <= base.version) return;
+    handleRemote(cloud, cur.current);
   }
 
-  // Always keep references to the newest versions of these functions.
   const syncRef = useRef(syncNow);
   syncRef.current = syncNow;
   const checkRef = useRef(checkRemote);
   checkRef.current = checkRemote;
 
-  // 1) When the workspace changes: compare this device with the cloud.
+  // auto-save: instantly on this device, then to the cloud shortly after (if online)
   useEffect(() => {
-    let cancelled = false;
-    setPhase("loading");
-    setConflict(null);
-    latest.current = null;
-    (async () => {
-      const local = readJSON(localKey(ws));
-      const base = readJSON(baseKey(ws));
-      const cloud = await fetchCloud(ws);
-      if (cancelled) return;
-
-      if (!local && !cloud) {
-        setData(empty);
-        setPhase("form");
-        return;
-      }
-      if (!cloud) {
-        setFound({ snap: local, from: "this device", cloud: null });
-        setPhase("welcome");
-        return;
-      }
-      if (!local) {
-        setFound({ snap: cloud.snap, from: `the cloud (saved on ${cloud.device})`, cloud });
-        setPhase("welcome");
-        return;
-      }
-      const { merged, conflicts } = merge3(local, cloud.snap, base?.snap);
-      if (conflicts.length) {
-        setConflict({ items: conflicts, merged, cloud, local });
-        setChoices({});
-        setPhase("conflict");
-        return;
-      }
-      const snap = { ...merged, updatedAt: Math.max(local.updatedAt, cloud.snap.updatedAt) };
-      let from = "this device and the cloud (merged)";
-      if (same(merged, local)) from = "this device";
-      else if (same(merged, cloud.snap)) from = `the cloud (saved on ${cloud.device})`;
-      setFound({ snap, from, cloud });
-      setPhase("welcome");
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [ws]);
-
-  // 2) Watch the internet turning on/off. When it returns, sync what we saved offline.
-  useEffect(() => {
-    const goOnline = () => {
-      setOnline(true);
-      if (phaseRef.current === "form" && latest.current) {
-        setStatus("saving");
-        syncRef.current();
-      }
-    };
-    const goOffline = () => setOnline(false);
-    window.addEventListener("online", goOnline);
-    window.addEventListener("offline", goOffline);
-    return () => {
-      window.removeEventListener("online", goOnline);
-      window.removeEventListener("offline", goOffline);
-    };
-  }, []);
-
-  // 3) Auto-save: instantly on this device, then to the cloud shortly after.
-  useEffect(() => {
-    if (phase !== "form") return;
-    const snap = { ...data, updatedAt: Date.now() };
-    latest.current = snap;
-    writeJSON(localKey(ws), snap);
-
+    if (phase !== "app") return;
+    writeJSON(localKey(ws), data);
     clearTimeout(timer.current);
-    if (!navigator.onLine) {
+    if (!online) {
       setStatus("pending");
       return;
     }
     setStatus("saving");
     timer.current = setTimeout(() => syncRef.current(), 700);
-  }, [data, phase, ws]);
+  }, [data, phase, ws, online]);
 
-  // 4) Live updates: the cloud tells us when another device saves (plus a slow check as a backup).
+  // coming back online: send what we saved while away, then look for news from other devices
   useEffect(() => {
-    const channel = supabase
-      .channel(`workspace-${ws}`)
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "workspaces", filter: `id=eq.${ws}` },
-        () => checkRef.current()
-      )
-      .subscribe();
-    const poll = setInterval(() => checkRef.current(), 8000);
+    if (!online || phase !== "app") return;
+    (async () => {
+      await syncRef.current();
+      await checkRef.current();
+    })();
+  }, [online, phase]);
+
+  // real internet changes
+  useEffect(() => {
+    const on = () => {
+      setRealOnline(true);
+      log("Internet is back", "ok");
+    };
+    const off = () => {
+      setRealOnline(false);
+      log("Internet lost. Working offline.", "warn");
+    };
+    window.addEventListener("online", on);
+    window.addEventListener("offline", off);
     return () => {
-      supabase.removeChannel(channel);
+      window.removeEventListener("online", on);
+      window.removeEventListener("offline", off);
+    };
+  }, [log]);
+
+  // live updates from the database, plus a slow check as a safety net
+  useEffect(() => {
+    const unsub = subscribe(
+      ws,
+      () => checkRef.current(),
+      (s) => setChannel(s === "SUBSCRIBED" ? "connected" : String(s).toLowerCase().replace(/_/g, " "))
+    );
+    const poll = setInterval(() => checkRef.current(), 8000);
+    const visible = () => document.visibilityState === "visible" && checkRef.current();
+    document.addEventListener("visibilitychange", visible);
+    return () => {
+      unsub();
       clearInterval(poll);
+      document.removeEventListener("visibilitychange", visible);
     };
   }, [ws]);
 
-  const set = (patch) => setData((d) => ({ ...d, ...patch }));
+  // remember how far you scrolled
+  useEffect(() => {
+    let t;
+    const onScroll = () => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        if (phaseRef.current !== "app") return;
+        const y = Math.round(window.scrollY);
+        if (Math.abs(y - (cur.current.scroll || 0)) > 40) patch({ scroll: y });
+      }, 500);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, [patch]);
 
-  const takeCloudAsBase = (cloud) => {
-    if (cloud) writeJSON(baseKey(ws), { snap: cloud.snap, version: cloud.version });
-  };
+  // another browser tab on this same device changed the work: bring that change in (keep this tab's own place)
+  useEffect(() => {
+    const onStorage = (e) => {
+      if (e.key !== localKey(ws) || !e.newValue || phaseRef.current !== "app") return;
+      let incoming;
+      try {
+        incoming = normalize(JSON.parse(e.newValue));
+      } catch {
+        return;
+      }
+      const mine = cur.current;
+      if (sameContent(incoming, mine) || (incoming.updatedAt || 0) < (mine.updatedAt || 0)) return;
+      setData({ ...incoming, stage: mine.stage, selectedId: mine.selectedId, tab: mine.tab, scroll: mine.scroll, wizardStep: mine.wizardStep });
+      log("Updated from another tab on this device", "ok");
+      say("Updated from your other tab");
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [ws, log, say]);
 
-  const resume = () => {
-    takeCloudAsBase(found.cloud);
-    const rest = { ...found.snap };
-    delete rest.updatedAt;
-    setData({ ...empty, ...rest });
-    setPhase("form");
-  };
+  // live "devices here now" (only while online)
+  useEffect(() => {
+    if (phase !== "app" || !online) return;
+    const h = joinPresence(ws, { device: DEVICE, stage: cur.current.stage, at: Date.now() }, setPeers);
+    presence.current = h;
+    return () => {
+      if (h) h.leave();
+      presence.current = null;
+      setPeers([]);
+    };
+  }, [ws, phase, online]);
+  useEffect(() => {
+    if (presence.current) presence.current.update({ device: DEVICE, stage: data.stage, at: Date.now() });
+  }, [data.stage]);
 
-  const startFresh = () => {
-    takeCloudAsBase(found.cloud);
-    setData(empty);
-    setPhase("form");
+  // Ctrl+K opens the command bar
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (phaseRef.current === "app") setPalette((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // accessibility preferences
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = prefs.theme;
+    root.dataset.contrast = prefs.contrast ? "high" : "normal";
+    root.dataset.large = prefs.large ? "yes" : "no";
+    root.dataset.still = prefs.still ? "yes" : "no";
+    writeJSON(PREFS_KEY, prefs);
+  }, [prefs]);
+
+  // ---------- actions ----------
+  const go = (stage) => {
+    const p = { stage };
+    if (stage === "configure") {
+      p.tab = "inspector";
+      if (!cur.current.selectedId && cur.current.widgets[0]) p.selectedId = cur.current.widgets[0].id;
+    }
+    patch(p);
+    checkpoint(`Reached the ${STAGES.find((x) => x.id === stage).label} stage`, { ...cur.current, ...p });
+    window.scrollTo({ top: 0 });
   };
+  const select = (id) => patch({ selectedId: id, tab: "inspector" });
+  const addWidget = (type) => {
+    const w = makeWidget(type);
+    edit((d) => ({ widgets: [...d.widgets, w], selectedId: w.id, tab: "inspector" }));
+    say(`Added ${w.title}`);
+  };
+  const moveWidget = (i, dir) =>
+    edit((d) => {
+      const list = [...d.widgets];
+      const j = i + dir;
+      if (j < 0 || j >= list.length) return {};
+      [list[i], list[j]] = [list[j], list[i]];
+      return { widgets: list };
+    });
+  const duplicate = (id) =>
+    edit((d) => {
+      const i = d.widgets.findIndex((w) => w.id === id);
+      if (i < 0) return {};
+      const copy = { ...JSON.parse(JSON.stringify(d.widgets[i])), id: "w_" + randomCode(5), title: d.widgets[i].title + " copy" };
+      const list = [...d.widgets];
+      list.splice(i + 1, 0, copy);
+      return { widgets: list, selectedId: copy.id };
+    });
+  const remove = (id) => {
+    const i = cur.current.widgets.findIndex((w) => w.id === id);
+    const w = cur.current.widgets[i];
+    if (!w) return;
+    edit((d) => ({ widgets: d.widgets.filter((x) => x.id !== id), selectedId: d.selectedId === id ? null : d.selectedId }));
+    say(`Deleted ${w.title}`, {
+      label: "Undo",
+      fn: () => {
+        edit((d) => {
+          const list = [...d.widgets];
+          list.splice(Math.min(i, list.length), 0, w);
+          return { widgets: list, selectedId: w.id };
+        });
+        setToast(null);
+      },
+    });
+  };
+  const setWizard = (p) => edit((d) => ({ wizard: { ...d.wizard, ...p } }));
+  const publish = () => {
+    const published = { at: Date.now(), name: cur.current.wizard.name, visibility: cur.current.wizard.visibility, widgets: cur.current.widgets.length, by: DEVICE };
+    patch({ published });
+    checkpoint("Published the dashboard", { ...cur.current, published }, true);
+    say("Published");
+    log("Dashboard published", "ok");
+  };
+  const unpublish = () => patch({ published: null, wizardStep: 1 });
 
   const applyConflict = () => {
-    const out = { ...conflict.merged };
-    for (const it of conflict.items) {
-      const ch = choices[it.field];
-      if (ch === "theirs") out[it.field] = it.theirs;
-      else if (ch === "both") out[it.field] = `${it.mine}\n---\n${it.theirs}`;
-      else out[it.field] = it.mine;
-    }
-    takeCloudAsBase(conflict.cloud);
-    setData({ ...empty, ...out });
+    const state = resolveConflicts(conflict.result, choices);
+    checkpoint("Before resolving the conflict (this device)", conflict.local, true);
+    checkpoint("After resolving the conflict", state, true);
+    setBase({ snap: conflict.cloud.snap, version: conflict.cloud.version });
+    rev.current++;
+    dirty.current = true;
+    setData({ ...state, updatedAt: Date.now() });
     setConflict(null);
     setChoices({});
-    setPhase("form");
+    setPhase("app");
+    log("Conflict resolved", "ok");
+    say("Conflict resolved");
   };
 
-  const openWorkspace = () => {
-    const code = codeInput.trim().toUpperCase();
-    if (!code) return;
-    localStorage.setItem(WS_KEY, code);
-    setCodeInput("");
+  const restore = (id) => {
+    const cp = points.find((h) => h.id === id);
+    if (!cp) return;
+    const before = cur.current;
+    checkpoint("Before restoring", before, true);
+    const strip = ({ role, tab, scroll, updatedAt, ...rest }) => rest; // keep your own role, panel and scroll
+    edit(() => strip(cp.snap));
+    log(`Restored “${cp.label}”`, "ok");
+    say(`Restored “${cp.label}”`, { label: "Undo", fn: () => { edit(() => strip(before)); setToast(null); } });
+  };
+
+  const toggleOffline = () => {
+    setSimOffline((v) => {
+      log(v ? "Back online (demo)" : "Went offline (demo)", v ? "ok" : "warn");
+      return !v;
+    });
+  };
+  const otherDevice = async () => {
+    setBusy(true);
+    const res = await simulateOtherDevice(ws, cur.current.selectedId);
+    setBusy(false);
+    if (res.ok || res.conflict) {
+      log("Tablet-B edited the dashboard in the cloud", "info");
+      say(onlineRef.current ? "Tablet-B made a change" : "Tablet-B made a change. You will see it when you go online.");
+    } else say("Could not reach the cloud for the demo edit.");
+  };
+  const switchWorkspace = (code) => {
+    setWorkspace(code);
+    history.replaceState(null, "", location.pathname);
+    setSimOffline(false);
     setWs(code);
   };
+  const newWorkspace = () => switchWorkspace(randomCode(6));
+  const openWorkspace = () => {
+    const code = wsInput.trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{3,20}$/.test(code)) return say("Use 3 to 20 letters or numbers.");
+    setWsInput("");
+    switchWorkspace(code);
+  };
+  const copyLink = async () => {
+    const link = shareLink(ws);
+    try {
+      await navigator.clipboard.writeText(link);
+      say("Link copied. Open it on another device.");
+    } catch {
+      say(`Copy this link: ${link}`);
+    }
+  };
 
-  // ---------- pieces of the screen ----------
-  const Top = (
-    <div className="top">
-      <div className="brand">State<span>Sync</span></div>
-      <div className="pills">
-        <span className={`pill ${online ? "ok" : "bad"}`}>{online ? "🟢 Online" : "🔴 Offline"}</span>
-        {phase === "form" && (
-          <span className={`pill ${status === "saved" ? "ok" : status === "error" ? "bad" : "warn"}`}>
-            {{ saved: "All changes saved", saving: "Saving...", pending: "Saved on this device", error: "Cloud unreachable" }[status]}
-          </span>
-        )}
-      </div>
-    </div>
-  );
+  const saveCheckpoint = () => {
+    checkpoint("Saved by you", undefined, true);
+    say("Restore point saved");
+  };
+  const commands = [
+    ...STAGES.map((s) => ({ name: `Go to ${s.label}`, group: "Stage", run: () => go(s.id) })),
+    ...ADD_TYPES.map(([type, label]) => ({ name: `Add ${label}`, group: "Widgets", disabled: !can, run: () => addWidget(type) })),
+    ...TABS.map(([id, label]) => ({ name: `Open the ${label} tab`, group: "Panels", run: () => patch({ tab: id }) })),
+    { name: "Save a restore point", group: "History", disabled: !can, run: saveCheckpoint },
+    { name: "Copy link for another device", group: "Share", run: copyLink },
+    { name: simOffline ? "Come back online" : "Go offline (demo)", group: "Demo", run: toggleOffline },
+    { name: prefs.theme === "night" ? "Switch to the day theme" : "Switch to the night theme", group: "Accessibility", run: () => setPrefs((x) => ({ ...x, theme: x.theme === "night" ? "day" : "night" })) },
+  ];
+  const others = peers.filter((p) => p.device !== DEVICE);
 
-  const baseSnap = readJSON(baseKey(ws))?.snap;
-  const unsynced = FIELDS.filter((f) => f !== "step" && get(data, f) !== get(baseSnap, f)).map((f) => LABELS[f]);
-
-  const WorkspaceBox = (
-    <div className="workspace">
-      Workspace code: <code>{ws}</code> · type this code on another device to open the same work
-      {phase === "form" && (
-        <div className="row">
-          <input placeholder="Open another workspace code" value={codeInput} onChange={(e) => setCodeInput(e.target.value)} />
-          <button className="btn" onClick={openWorkspace}>Open</button>
-        </div>
-      )}
-    </div>
-  );
+  if (crashNow) throw new Error("Simulated crash for the demo");
 
   // ---------- screens ----------
-  if (phase === "loading")
-    return (<>{Top}<div className="card">Looking for your saved work...</div></>);
+  const waiting = describeChanges(data, baseInfo?.snap);
+  const selected = data.widgets.find((w) => w.id === data.selectedId) || null;
+  const statusLabel = { saved: "All changes saved", saving: "Saving", pending: "Saved on this device", error: "Cloud unreachable" }[status];
 
-  if (phase === "welcome")
-    return (
-      <>
-        {Top}
-        <div className="card">
-          <h2>Welcome back!</h2>
-          <p>
-            You were on <b>Step {found.snap.step}</b> ({STEP_NAMES[found.snap.step - 1]}) with unsaved work.
-            Latest copy found on <b>{found.from}</b>, saved at {timeOf(found.snap.updatedAt)}.
-          </p>
-          <div className="row">
-            <button className="btn primary" onClick={resume}>Resume where I left off</button>
-            <button className="btn" onClick={startFresh}>Start fresh</button>
-          </div>
-          {WorkspaceBox}
-        </div>
-      </>
-    );
-
-  if (phase === "conflict") {
-    const allChosen = conflict.items.every((it) => choices[it.field]);
-    return (
-      <>
-        {Top}
-        <div className="card">
-          <h2>⚠️ Two versions found</h2>
-          <p>
-            This device and <b>{conflict.cloud.device}</b> both changed the same thing. Choose what to keep.
-          </p>
-          {conflict.items.map((it) => (
-            <div key={it.field} style={{ marginBottom: 18 }}>
-              <b>{LABELS[it.field]}</b>
-              <div className={`choice ${choices[it.field] === "mine" ? "picked" : ""}`} onClick={() => setChoices({ ...choices, [it.field]: "mine" })}>
-                <small>This device · changed at {timeOf(conflict.local.updatedAt)}</small>
-                {it.mine || "(empty)"}
-              </div>
-              <div className={`choice ${choices[it.field] === "theirs" ? "picked" : ""}`} onClick={() => setChoices({ ...choices, [it.field]: "theirs" })}>
-                <small>{conflict.cloud.device} · saved at {timeOf(conflict.cloud.snap.updatedAt)}</small>
-                {it.theirs || "(empty)"}
-              </div>
-              <button className="btn" onClick={() => setChoices({ ...choices, [it.field]: "both" })}>
-                {choices[it.field] === "both" ? "✔ Keeping both" : "Keep both"}
-              </button>
-            </div>
-          ))}
-          <button className="btn primary" disabled={!allChosen} onClick={applyConflict}>Apply my choices</button>
-        </div>
-      </>
-    );
-  }
-
-  return (
-    <>
-      {Top}
-      {!online && (
-        <div className="banner offline">
-          📴 <b>You are offline.</b> Your work is safe on this device and will sync when the internet returns.
-          {unsynced.length > 0 && <> Waiting to sync: <b>{unsynced.join(", ")}</b>.</>}
+  const canvas = (tools) => (
+    <div className="canvas">
+      {data.widgets.length === 0 && (
+        <div className="empty-canvas">
+          <h3>This dashboard is empty</h3>
+          <p>Add a widget to begin.</p>
         </div>
       )}
-      <div className="card">
-        <div className="steps">
-          {STEP_NAMES.map((n, i) => (
-            <div key={n} className={`step ${data.step >= i + 1 ? "done" : ""}`}>{i + 1}. {n}</div>
-          ))}
-        </div>
-        <h2>Job Application: Step {data.step} of 3</h2>
+      {data.widgets.map((w, i) => (
+        <WidgetCard
+          key={w.id}
+          w={w}
+          index={i}
+          count={data.widgets.length}
+          selected={w.id === data.selectedId}
+          tools={tools}
+          onSelect={() => select(w.id)}
+          onMove={(d) => moveWidget(i, d)}
+          onDuplicate={() => duplicate(w.id)}
+          onDelete={() => remove(w.id)}
+        />
+      ))}
+    </div>
+  );
 
-        {data.step === 1 && (
-          <>
-            <label>Full name</label>
-            <input placeholder="Full name" value={data.name} onChange={(e) => set({ name: e.target.value })} />
-            <label>Email</label>
-            <input placeholder="Email" value={data.email} onChange={(e) => set({ email: e.target.value })} />
-          </>
-        )}
-        {data.step === 2 && (
-          <>
-            <label>Skills</label>
-            <input placeholder="Your skills" value={data.skills} onChange={(e) => set({ skills: e.target.value })} />
-            <label>Why should we hire you?</label>
-            <textarea rows={6} placeholder="Why should we hire you?" value={data.why} onChange={(e) => set({ why: e.target.value })} />
-          </>
-        )}
-        {data.step === 3 && (
-          <div className="review">
-            <p><b>Name:</b> {data.name}</p>
-            <p><b>Email:</b> {data.email}</p>
-            <p><b>Skills:</b> {data.skills}</p>
-            <p><b>Why:</b> {data.why}</p>
+  const titleBox = (
+    <input
+      className="doc-title"
+      aria-label="Dashboard title"
+      value={data.title}
+      disabled={!can}
+      onChange={(e) => patch({ title: e.target.value })}
+    />
+  );
+
+  let body = null;
+  if (phase === "loading") body = <p className="loading">Looking for your saved work...</p>;
+  if (phase === "welcome")
+    body = <WelcomeScreen found={found} lines={describeResume(found.state, found.base)} ws={ws} onResume={resume} onFresh={startFresh} />;
+  if (phase === "conflict") body = <ConflictScreen conflict={conflict} choices={choices} setChoices={setChoices} onApply={applyConflict} />;
+  if (phase === "app")
+    body = (
+      <div className="layout">
+        <div className="main-col">
+          {titleBox}
+          {data.stage === "design" && (
+            <>
+              <div className="toolbar" role="group" aria-label="Add a widget">
+                <span className="toolbar-label">Add</span>
+                {ADD_TYPES.map(([type, label]) => (
+                  <button key={type} className="chip" disabled={!can} onClick={() => addWidget(type)}>{label}</button>
+                ))}
+              </div>
+              {!can && <p className="hint">Viewer role: you can look but not edit. Switch in the Access tab.</p>}
+              {canvas(can)}
+            </>
+          )}
+          {data.stage === "configure" && (
+            <>
+              <p className="hint">Select a widget, then change it in the Edit panel.</p>
+              {canvas(false)}
+            </>
+          )}
+          {data.stage === "review" && (
+            <>
+              <section className="panel-block">
+                <h2>Before you publish</h2>
+                <Checklist data={data} />
+                <h3>Waiting to sync ({waiting.length})</h3>
+                <ul className="list">
+                  {waiting.length === 0 && <li className="muted">Nothing. Everything is in the cloud.</li>}
+                  {waiting.map((n, i) => <li key={i}>{n}</li>)}
+                </ul>
+                <div className="actions">
+                  <button className="btn" onClick={() => go("design")}>Back to design</button>
+                  <button className="btn primary" onClick={() => go("publish")}>Continue to publish</button>
+                </div>
+              </section>
+              <h3 className="preview-title">Preview</h3>
+              {canvas(false)}
+            </>
+          )}
+          {data.stage === "publish" && (
+            <PublishWizard data={data} can={can} onWizard={setWizard} onStep={(n) => patch({ wizardStep: n })} onPublish={publish} onUnpublish={unpublish} />
+          )}
+        </div>
+
+        <aside className="side" aria-label="Tools">
+          <div className="tabs" role="tablist" aria-label="Tools">
+            {TABS.map(([id, label]) => (
+              <button key={id} role="tab" id={`tab-${id}`} aria-selected={data.tab === id} aria-controls="tabpanel" onClick={() => patch({ tab: id })}>{label}</button>
+            ))}
+          </div>
+          <div className="tab-body" role="tabpanel" id="tabpanel" aria-labelledby={`tab-${data.tab}`}>
+            {data.tab === "inspector" && (
+              <Inspector widget={selected} can={can} onPatch={(p) => patchWidget(selected.id, p)} onDelete={() => remove(selected.id)} />
+            )}
+            {data.tab === "scratch" && <Scratchpad text={data.scratch} onChange={(t) => patch({ scratch: t })} />}
+            {data.tab === "sync" && (
+              <SyncPanel
+                link={shareLink(ws)}
+                peers={peers}
+                ws={ws}
+                device={DEVICE}
+                online={online}
+                simOffline={simOffline}
+                status={status}
+                base={baseInfo}
+                data={data}
+                lastSync={lastSync}
+                events={events}
+                channel={channel}
+                workspaceInput={wsInput}
+                setWorkspaceInput={setWsInput}
+                onOpenWorkspace={openWorkspace}
+                onCopyLink={copyLink}
+              />
+            )}
+            {data.tab === "history" && <HistoryPanel items={points} data={data} can={can} onSave={saveCheckpoint} onRestore={restore} />}
+            {data.tab === "demo" && (
+              <DemoPanel simOffline={simOffline} onToggleOffline={toggleOffline} onOtherDevice={otherDevice} onCrash={() => setCrashNow(true)} onNewWorkspace={newWorkspace} busy={busy} />
+            )}
+            {data.tab === "access" && (
+              <AccessPanel role={data.role} onRole={(r) => patch({ role: r })} prefs={prefs} onPrefs={(p) => setPrefs((x) => ({ ...x, ...p }))} />
+            )}
+          </div>
+        </aside>
+      </div>
+    );
+
+  return (
+    <div className="shell" data-stage={phase === "app" ? data.stage : "design"}>
+      <a className="skip" href="#main">Skip to the dashboard</a>
+      <div className="aurora" aria-hidden="true" />
+      <header className="topbar">
+        <div className="brand">
+          <span className="logo" aria-hidden="true" />
+          <span>StateSync Studio</span>
+        </div>
+        {phase === "app" && <ThreadNav stage={data.stage} onGo={go} />}
+        <div className="pills">
+          <span className={`pill ${online ? "ok" : "bad"}`}><i className="dot" aria-hidden="true" />{online ? "Online" : "Offline"}</span>
+          {phase === "app" && <span className={`pill ${status === "saved" ? "ok" : status === "error" ? "bad" : "warn"}`}>{statusLabel}</span>}
+          {phase === "app" && <span className="pill">{can ? "Editor" : "Viewer"}</span>}
+          {phase === "app" && others.length > 0 && (
+            <span className="peers" role="group" aria-label={`${others.length} other device${others.length > 1 ? "s" : ""} here now`}>
+              {others.slice(0, 4).map((p) => (
+                <span key={p.device} className="avatar" style={{ "--hue": hueOf(p.device) }} title={`${p.device}, ${STAGES.find((x) => x.id === p.stage)?.label || "Design"} stage`}>{initialsOf(p.device)}</span>
+              ))}
+              <span className="peers-text">{others.length} other device{others.length > 1 ? "s" : ""} here</span>
+            </span>
+          )}
+          {phase === "app" && <button className="btn small" onClick={() => setPalette(true)} aria-label="Open the command bar" title="Command bar (Ctrl+K)">Commands <kbd>Ctrl K</kbd></button>}
+          {phase === "app" && <button className="btn small" onClick={copyLink}>Share</button>}
+        </div>
+      </header>
+
+      {RECOVERED && phase !== "app" && <div className="banner info" role="status">This page was closed unexpectedly. Nothing was lost, because every change is saved the moment you make it.</div>}
+      {phase === "app" && !online && (
+        <div className="banner offline" role="status">
+          <b>You are offline.</b> Your work is safe on this device and will sync when the connection returns.
+          {waiting.length > 0 && <> Waiting to sync: {waiting.join(", ")}.</>}
+        </div>
+      )}
+
+      <main id="main">{body}</main>
+
+      <footer className="foot">
+        Workspace <code>{ws}</code> on {DEVICE}
+      </footer>
+
+      <CommandPalette open={palette} onClose={() => setPalette(false)} commands={commands} />
+
+      <div className="toast-zone" role="status" aria-live="polite">
+        {toast && (
+          <div className="toast">
+            <span>{toast.text}</span>
+            {toast.action && <button onClick={toast.action.fn}>{toast.action.label}</button>}
           </div>
         )}
-
-        <div className="row">
-          {data.step > 1 && <button className="btn" onClick={() => set({ step: data.step - 1 })}>Back</button>}
-          {data.step < 3 && <button className="btn primary" onClick={() => set({ step: data.step + 1 })}>Next</button>}
-        </div>
-
-        {WorkspaceBox}
       </div>
-      {notice && <div className="toast">{notice}</div>}
-    </>
+    </div>
   );
 }
