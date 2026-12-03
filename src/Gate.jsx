@@ -1,12 +1,12 @@
 // Gate.jsx: the front door. It decides WHO is using the web application and WHICH workspace opens:
 //   signed in  -> the person's own private workspace (the same one on every device),
 //                 or a workspace someone shared with them (opened from a share link),
-//   guest      -> an open workspace kept on this device, like before.
+//   signed out -> the sign-in screen. A new device or a share link always starts here.
 import { useCallback, useEffect, useState } from "react";
 import App from "./App.jsx";
 import { AuthScreen } from "./auth-ui.jsx";
-import { accessFor, currentUser, myWorkspace, onSignedOut, openAccess, setGuestMode, signIn, signOut, signUp, wantsGuest } from "./auth";
-import { baseKey, fetchCloud, getWorkspace, localKey, readJSON, writeJSON } from "./cloud";
+import { currentUser, myWorkspace, onSignedOut, openAccess, signIn, signOut, signUp } from "./auth";
+import { baseKey, fetchCloud, localKey, readJSON, writeJSON } from "./cloud";
 import { initialState, normalize } from "./state";
 
 const INVITE = (() => {
@@ -64,15 +64,6 @@ export default function Gate() {
     [seedNewAccount]
   );
 
-  const openGuest = useCallback(async () => {
-    const ws = getWorkspace();
-    if (INVITE) {
-      const a = await accessFor(ws);
-      if (["private", "owner", "editor", "viewer"].includes(a)) return setS({ status: "out", note: "private" });
-    }
-    setS({ status: "ready", user: null, ws, access: "guest" });
-  }, []);
-
   // first look: is someone already signed in on this device?
   useEffect(() => {
     let alive = true;
@@ -80,18 +71,12 @@ export default function Gate() {
       const user = await currentUser();
       if (!alive) return;
       if (user) openFor(user);
-      else if (INVITE) {
-        const a = await accessFor(INVITE);
-        if (!alive) return;
-        if (wantsGuest() && !["private", "owner", "editor", "viewer"].includes(a)) openGuest();
-        else setS({ status: "out", note: ["private", "owner", "editor", "viewer"].includes(a) ? "private" : "invite" });
-      } else if (wantsGuest()) openGuest();
-      else setS({ status: "out", note: null });
+      else setS({ status: "out", note: INVITE ? "invite" : null });
     })();
     return () => {
       alive = false;
     };
-  }, [openFor, openGuest]);
+  }, [openFor]);
 
   // signing out in another tab signs out here too
   useEffect(() => onSignedOut(() => setS((x) => (x.status === "ready" && x.user ? { status: "out", note: null } : x))), []);
@@ -100,16 +85,10 @@ export default function Gate() {
     setBusy(true);
     const res = await (mode === "up" ? signUp : signIn)(email.trim(), password);
     if (res.ok) {
-      setGuestMode(false);
       await openFor(res.user);
     }
     setBusy(false);
     return res;
-  };
-
-  const guest = () => {
-    setGuestMode(true);
-    openGuest();
   };
 
   const leave = async () => {
@@ -125,13 +104,12 @@ export default function Gate() {
       localStorage.removeItem(ACCT_KEY(s.user.id));
     }
     await signOut();
-    setGuestMode(false);
     setS({ status: "out", note: null });
   };
 
   if (s.status === "loading") return <p className="loading">Opening StateSync Studio...</p>;
   if (s.status === "out")
-    return <AuthScreen note={s.note} onSignIn={submit("in")} onSignUp={submit("up")} onGuest={guest} busy={busy} canGuest={s.note !== "private"} />;
+    return <AuthScreen note={s.note} onSignIn={submit("in")} onSignUp={submit("up")} busy={busy} />;
   return (
     <App
       key={`${s.user ? s.user.id : "guest"}:${s.ws}`}

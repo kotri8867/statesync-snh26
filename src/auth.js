@@ -28,7 +28,7 @@ export function friendly(error) {
   if (m.includes("password") && m.includes("least")) return "Use a password with at least 6 characters.";
   if (m.includes("valid email") || m.includes("invalid email")) return "That email address does not look right.";
   if (m.includes("rate limit") || m.includes("too many")) return "Too many tries. Wait a minute, then try again.";
-  if (m.includes("failed to fetch") || m.includes("network")) return "Cannot reach the internet. Sign-in needs a connection. Guest mode works offline.";
+  if (m.includes("failed to fetch") || m.includes("network")) return "Cannot reach the internet. Sign-in needs a connection.";
   return "Something went wrong. Please try again.";
 }
 

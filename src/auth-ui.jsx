@@ -43,7 +43,7 @@ const POINTS = [
   ["✦", "Share without risk", "Invited people are viewers. Only you decide who may edit."],
 ];
 
-export function AuthScreen({ note, canGuest, busy, onSignIn, onSignUp, onGuest }) {
+export function AuthScreen({ note, busy, onSignIn, onSignUp }) {
   const [mode, setMode] = useState("in");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -67,7 +67,7 @@ export function AuthScreen({ note, canGuest, busy, onSignIn, onSignUp, onGuest }
       : note === "invite"
       ? ["You were invited", "Sign in or create an account to open the shared workspace."]
       : note === "offline"
-      ? ["You are offline", "Signing in needs the internet. Guest mode still works."]
+      ? ["You are offline", "Signing in needs the internet. Connect and try again."]
       : null;
 
   return (
@@ -121,15 +121,6 @@ export function AuthScreen({ note, canGuest, busy, onSignIn, onSignUp, onGuest }
               {busy ? "One moment..." : mode === "in" ? "Sign in" : "Create account"}
             </button>
           </form>
-          {canGuest && (
-            <>
-              <div className="or" aria-hidden="true"><span>or</span></div>
-              <button className="btn guest-btn" type="button" onClick={onGuest}>
-                <b>Continue as guest</b>
-                <small>Try it without an account. Your work stays on this device and in an open workspace.</small>
-              </button>
-            </>
-          )}
           <p className="fine">Sign-in is handled by Supabase Auth. This site never sees or stores your password.</p>
         </section>
       </main>
