@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { makeAway, timeAgo, initialState, merge3, resolveConflicts, calc, scratchResults, describeChanges, describeResume, flatten, unflatten, sameState, normalize, makeWidget } from "../src/state.js";
+import { makeAway, timeAgo, initialState, merge3, resolveConflicts, calc, scratchResults, describeChanges, describeResume, flatten, unflatten, sameState, normalize, makeWidget, parseData, viewerView, STAGES } from "../src/state.js";
 
 let n = 0;
 const t = (name, fn) => { fn(); n++; console.log("ok -", name); };
@@ -140,3 +140,43 @@ console.log(`\n${n} tests passed`);
   assert.equal(timeAgo(now - 3 * 86400_000, now), "3 days");
   console.log("ok - timeAgo says it in plain words");
 }
+
+t("six stages in the right order", () => {
+  assert.deepEqual(STAGES.map((x) => x.id), ["design", "configure", "data", "review", "share", "publish"]);
+  assert.ok(describeResume(initialState(), null).some((l) => l.text.includes("of 6")));
+});
+
+t("parseData: chart lines, header skipped, junk counted", () => {
+  const r = parseData("bar", "Region, Sales\nNorth, 42\nSouth, $31\nbad line\nEast; 56");
+  assert.deepEqual(r.patch.labels, ["North", "South", "East"]);
+  assert.deepEqual(r.patch.series, [42, 31, 56]);
+  assert.ok(r.note.includes("1 line skipped"));
+  assert.ok(parseData("line", "just words").error);
+  assert.ok(parseData("bar", "").error);
+});
+
+t("parseData: table from pasted spreadsheet (tabs) pads short rows", () => {
+  const r = parseData("table", "A\tB\tC\n1\t2\t3\n4\t5");
+  assert.deepEqual(r.patch.columns, ["A", "B", "C"]);
+  assert.deepEqual(r.patch.rows, [["1", "2", "3"], ["4", "5", ""]]);
+  assert.ok(parseData("table", "only header").error);
+});
+
+t("pasted but unapplied data is part of the state, restored and noticed", () => {
+  const s = { ...initialState(), dataDraft: { widgetId: "w3", text: "North, 1" } };
+  assert.ok(sameState(s, unflatten(flatten(s))));
+  assert.equal(normalize(JSON.parse(JSON.stringify(s))).dataDraft.text, "North, 1");
+  assert.ok(describeResume(s, null).some((l) => l.text.includes("Pasted data")));
+  assert.ok(!sameState(s, initialState()));
+});
+
+t("viewerView: owner's work wins, viewer keeps own place and scratchpad", () => {
+  const cloud = { ...initialState(), title: "Owner title", stage: "publish", scratch: "owner calc" };
+  const local = { ...initialState(), title: "stale", stage: "data", selectedId: "w2", scratch: "my calc", updatedAt: 5 };
+  const v = viewerView(cloud, local);
+  assert.equal(v.title, "Owner title");
+  assert.equal(v.stage, "data");
+  assert.equal(v.selectedId, "w2");
+  assert.equal(v.scratch, "my calc");
+  assert.equal(v.updatedAt, 5);
+});

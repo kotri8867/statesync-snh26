@@ -21,12 +21,16 @@ Example to use: "Think of a Google Doc, but it also remembers which paragraph yo
 | Merge | Combining two sets of changes into one |
 | Base | The last copy that this device and the cloud agreed on. It is the "before" picture |
 | Realtime | The database pushing a message to other devices the moment something is saved |
+| Account | An email and password. Each account owns one private workspace that follows the person to every device |
+| Guest | Someone using the web application without an account. Their workspace is open to anyone with its code |
+| Owner, Editor, Viewer | Owner made the workspace and controls access. Editor may change it. Viewer may only look |
+| Row level security (RLS) | Rules inside the database that decide which rows each person may read or change |
 
 ## 3. The screen, from top to bottom
 
 - **Top left**: the logo.
-- **The glowing line with four circles (the "thread")**: the four stages of the workflow: Design, Configure, Review, Publish. The glowing circle is where you are. The colour of the whole page changes with the stage. This is the signature of the design.
-- **Pills at the top right**: Online or Offline, saved status, role (Editor or Viewer), and the Share button.
+- **The glowing line with six circles (the "thread")**: the six stages of the workflow: Design (add widgets), Configure (edit one), Data (paste your own numbers), Review (checklist), Share (invite people), Publish (3-step wizard). The glowing circle is where you are. The colour of the whole page changes with the stage. This is the signature of the design.
+- **Pills at the top right**: Online or Offline, saved status, your role (Owner, Editor, Viewer or Guest), the Share button and a round account button (your initials).
 - **Canvas (left)**: the dashboard being built. Add buttons put new widgets on it.
 - **Side panel (right)** with five tabs: Edit, Calc, Sync, Demo, Access.
 
@@ -139,9 +143,32 @@ A service worker (`public/sw.js`) caches the page files so the web application o
 **What it does:** a search box that jumps to any stage, tab or action (add a widget, go offline, change theme, copy link, save a restore point). Keyboard only, screen-reader friendly.
 **How:** `palette.jsx`.
 
+### Feature 25: Sign up, sign in and guest mode
+**What the user sees:** the first screen is a sign-in card: Sign in or Create account (email and password), or Continue as guest. After signing in, the person lands in their own workspace. On a second device, the same email and password show Welcome back with the exact place.
+**How:** `auth.js` calls Supabase Auth. `Gate.jsx` is the front door: it finds the session, then asks the database `my_workspace()` for this person's one workspace (creating it the first time). Work done as a guest is copied into the new account the first time.
+**Say:** "Sync across devices needs to know who you are. That is why accounts matter here."
+
+### Feature 26: Roles enforced by the database
+**What it does:** an owner, an editor or a viewer is a real rule. A viewer sees the owner's work update live but cannot change anything.
+**How:** `supabase/auth-setup.sql` turns on row level security. The function `access_for()` answers "what may this person do here?", and the table's rules use it. A viewer's save simply changes zero rows, even if someone bypasses the web page. We tested exactly that.
+**Be honest:** guest workspaces stay open on purpose (the guest demo role is still interface-only).
+
+### Feature 27: Share stage and people list
+**What it does:** a link and QR code. Anyone who opens it and signs in joins as a viewer. The owner sees them in "People with access" and can promote them to editor or remove them. The role change reaches the other person's screen within seconds.
+**How:** `join_workspace()`, `list_members()`, `set_member_role()`, `remove_member()` in the SQL file; `ShareStage` in `stages.jsx`.
+**Be honest:** the link itself is the invitation, so anyone with it who signs in becomes a viewer until removed.
+
+### Feature 28: Data stage
+**What it does:** paste lines like `North, 42` (charts) or spreadsheet rows (tables), see "3 values found", press Apply. Text you pasted but did not apply is part of the saved state, so it waits on your other devices. This is the "unsaved work" example from the problem statement.
+**How:** `parseData()` in `state.js` (tested), `DataStage` in `stages.jsx`. The draft is stored as `dataDraft` in the state.
+
+### Feature 29: Six-stage workflow
+Design, Configure, Data, Review, Share, Publish. The thread, the colours and the Welcome back text all follow the six stages.
+
 ## 5. How to demo in 3 minutes
 
-1. Open the live link. Show the glowing thread and widgets. (15 s)
+0. Sign in on the laptop. On the phone, sign in with the same details: Welcome back appears. (30 s)
+1. Show the glowing thread (six stages) and widgets. (15 s)
 2. Click Configure, select a widget, type in Calc: `48.2 * 1.12`. Say "I am in the middle of work." (20 s)
 3. Click Share, open the link in a second window (or your phone). **Welcome back** appears with the story. Click Resume. Same stage, same widget, same calculation. (40 s)
 4. Change a widget title on one side; the other updates live. (20 s)
@@ -159,7 +186,7 @@ A service worker (`public/sw.js`) caches the page files so the web application o
 
 **What if two people type in the same text box?** We resolve per field, not per letter. The person chooses, or keeps both. Per-letter merging (called a CRDT) is possible later but is much bigger.
 
-**Is it secure?** Honest answer: the demo uses a random workspace code and open database rules. A production version needs sign-in and row-level security. The roles are interface-only now. We say this openly in the README.
+**Is it secure?** Accounts use Supabase Auth (I never handle passwords). Private workspaces are protected by row level security in the database, so a viewer or a stranger is refused by the database itself. Guest workspaces are open by design, and sharing uses the link as the invitation. These limits are in the README.
 
 **How does it scale?** One small row per workspace, version-checked writes, only changed workspaces are read, Realtime filtered to one workspace id. Supabase scales with the plan. A future step is storing only the differences instead of the whole state.
 
@@ -169,19 +196,22 @@ A service worker (`public/sw.js`) caches the page files so the web application o
 
 **What is the hardest part?** Merging without losing work and without false conflicts: the three-way merge in `state.js`, and avoiding infinite sync loops.
 
-**What did you test?** 14 logic tests (merging, conflicts, calculator, away summary), plus a 22-step browser test using simulated devices (resume, live update, auto-merge, offline conflict, crash, wizard, roles, themes, devices strip, history, away summary, tab sync, command bar, mobile layout). The QR maker was verified by decoding its output with OpenCV.
+**What did you test?** logic tests (merging, conflicts, calculator, away summary, data parsing), plus a browser test using simulated devices (resume, live update, auto-merge, offline conflict, crash, wizard, themes, devices strip, history, away summary, tab sync, command bar, mobile layout, sign-up, second-device sign-in, data paste, invite link, viewer refused by the database, promote and remove, sign out, guest carry-over). The QR maker was verified by decoding its output with OpenCV.
 
-**What would you add next?** Sign-in with real permissions, per-letter co-editing, history of versions, push notifications.
+**What would you add next?** Named email invitations, password reset, per-letter co-editing, history of versions kept in the cloud, push notifications.
 
 ## 7. The files, in one line each
 
 | File | Job |
 | --- | --- |
 | `src/state.js` | The brain: state shape, merge, conflicts, calculator. No screen code |
-| `src/cloud.js` | Talks to Supabase |
+| `src/cloud.js` | Talks to Supabase (the workspace data) |
+| `src/auth.js`, `src/Gate.jsx`, `src/auth-ui.jsx` | Accounts: sign-in logic, the front door that picks the workspace, the sign-in screen |
+| `src/stages.jsx` | The Data and Share stages |
+| `supabase/auth-setup.sql` | The database rules for accounts and sharing |
 | `src/App.jsx` | Runs the sync engine and arranges the page |
 | `src/screens.jsx` | Welcome back, conflict screen, publish wizard, thread |
-| `src/panels.jsx` | The five side-panel tabs |
+| `src/panels.jsx` | The six side-panel tabs |
 | `src/widgets.jsx`, `src/charts.jsx` | The dashboard pieces and SVG charts |
 | `src/history.js`, `src/qr.jsx`, `src/palette.jsx` | Restore points, the QR maker, the command bar |
 | `src/main.jsx` | Starts the app, crash catcher, service worker |

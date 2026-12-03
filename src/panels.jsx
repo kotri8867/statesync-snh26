@@ -244,7 +244,7 @@ export function SyncPanel({ link, peers, ws, device, online, simOffline, status,
   );
 }
 
-export function DemoPanel({ simOffline, onToggleOffline, onOtherDevice, onCrash, onNewWorkspace, busy }) {
+export function DemoPanel({ simOffline, onToggleOffline, onOtherDevice, onCrash, onNewWorkspace, busy, guest }) {
   return (
     <div className="stack">
       <h3>Demo tools</h3>
@@ -267,14 +267,20 @@ export function DemoPanel({ simOffline, onToggleOffline, onOtherDevice, onCrash,
       </div>
       <div className="demo-card">
         <b>4. Start over</b>
-        <p>Creates a fresh workspace with a new code. Your old work stays in the cloud under the old code.</p>
-        <button className="btn" onClick={onNewWorkspace}>New workspace</button>
+        {guest ? (
+          <>
+            <p>Creates a fresh guest workspace with a new code. Your old work stays in the cloud under the old code.</p>
+            <button className="btn" onClick={onNewWorkspace}>New workspace</button>
+          </>
+        ) : (
+          <p>Your account has one permanent workspace, so it follows you to every device. Use the guest mode on the sign-in screen for throwaway workspaces.</p>
+        )}
       </div>
     </div>
   );
 }
 
-export function AccessPanel({ role, onRole, prefs, onPrefs }) {
+export function AccessPanel({ role, onRole, prefs, onPrefs, access, user, ws, onSignOut, onWantAccount }) {
   const row = (key, label, hint) => (
     <label className="check">
       <input type="checkbox" checked={!!prefs[key]} onChange={(e) => onPrefs({ [key]: e.target.checked })} />
@@ -283,13 +289,36 @@ export function AccessPanel({ role, onRole, prefs, onPrefs }) {
   );
   return (
     <div className="stack">
+      <h3>Account</h3>
+      {user ? (
+        <div className="account-card">
+          <span className="avatar" aria-hidden="true">{(user.email || "?").slice(0, 2).toUpperCase()}</span>
+          <span className="who"><b>{user.email}</b><small>Signed in · workspace <code>{ws}</code></small></span>
+          <button className="btn small" onClick={onSignOut}>Sign out</button>
+        </div>
+      ) : (
+        <div className="account-card guest">
+          <span className="who"><b>Guest</b><small>Anyone with the workspace code can open this. Create an account to make it private.</small></span>
+          <button className="btn small primary" onClick={onWantAccount}>Sign in or create account</button>
+        </div>
+      )}
+
       <h3>Permissions</h3>
-      <p className="hint">Roles are saved and synced like everything else. In this demo a viewer cannot edit or publish.</p>
-      <div className="seg" role="group" aria-label="Role">
-        {["editor", "viewer"].map((r) => (
-          <button key={r} aria-pressed={role === r} onClick={() => onRole(r)}>{r === "editor" ? "Editor" : "Viewer"}</button>
-        ))}
-      </div>
+      {access === "guest" ? (
+        <>
+          <p className="hint">Guest demo: the role is saved and synced like everything else, but only the web page enforces it. Accounts are enforced by the database.</p>
+          <div className="seg" role="group" aria-label="Role">
+            {["editor", "viewer"].map((r) => (
+              <button key={r} aria-pressed={role === r} onClick={() => onRole(r)}>{r === "editor" ? "Editor" : "Viewer"}</button>
+            ))}
+          </div>
+        </>
+      ) : (
+        <p className="hint">
+          Your role here is <b>{access}</b>. This is enforced by the database itself, not only by the buttons you see.
+          {access === "viewer" && " You can look and follow along live, but changes are refused."}
+        </p>
+      )}
 
       <h3>Accessibility</h3>
       <p className="hint">Saved on this device only, because a screen and eyes differ from device to device.</p>

@@ -1,7 +1,7 @@
 import { Component, Fragment, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
-import App from "./App.jsx";
+import Gate from "./Gate.jsx";
 
 // If anything ever crashes, this screen appears. Because every change is saved the moment it is made,
 // one click restores the exact state (the app reopens on its "Welcome back" screen).
@@ -28,7 +28,7 @@ class Boundary extends Component {
 createRoot(document.getElementById("root")).render(
   <StrictMode>
     <Boundary>
-      <App />
+      <Gate />
     </Boundary>
   </StrictMode>
 );

@@ -4,7 +4,9 @@
 export const STAGES = [
   { id: "design", label: "Design", hint: "Add and arrange widgets" },
   { id: "configure", label: "Configure", hint: "Edit the selected widget" },
+  { id: "data", label: "Data", hint: "Paste your own numbers" },
   { id: "review", label: "Review", hint: "Check before publishing" },
+  { id: "share", label: "Share", hint: "Invite people safely" },
   { id: "publish", label: "Publish", hint: "Finish the 3-step wizard" },
 ];
 
@@ -53,6 +55,7 @@ export function initialState() {
     selectedId: null,
     tab: "inspector",
     scratch: "",
+    dataDraft: { widgetId: null, text: "" },
     wizardStep: 1,
     wizard: { name: "", visibility: "team", notify: true },
     role: "editor",
@@ -64,7 +67,7 @@ export function initialState() {
 
 // ---------- flattening: turn the state into small pieces so we can merge piece by piece ----------
 const DEFAULTS = initialState();
-const SIMPLE_KEYS = ["title", "stage", "selectedId", "tab", "scratch", "wizardStep", "wizard", "role", "scroll", "published"];
+const SIMPLE_KEYS = ["title", "stage", "selectedId", "tab", "scratch", "dataDraft", "wizardStep", "wizard", "role", "scroll", "published"];
 // "Navigation" pieces describe WHERE you are looking, not WHAT you made. Newest wins, never a conflict.
 export const NAV_KEYS = ["stage", "selectedId", "tab", "scroll", "wizardStep"];
 
@@ -224,7 +227,7 @@ export function labelFor(key, state) {
     const w = state.widgets.find((x) => "w:" + x.id === key);
     return w ? `Widget "${w.title}"` : "A widget";
   }
-  return { title: "Dashboard title", scratch: "Scratchpad", wizard: "Publish wizard answers", role: "Role", published: "Published status" }[key] || key;
+  return { title: "Dashboard title", scratch: "Scratchpad", dataDraft: "Pasted data (not applied yet)", wizard: "Publish wizard answers", role: "Role", published: "Published status" }[key] || key;
 }
 
 // List of unsent changes (what is waiting to sync), in plain words.
@@ -255,11 +258,13 @@ export function describeResume(state, base) {
   const calcs = scratchResults(state.scratch).filter((r) => r.result !== null || r.error).length;
   const lines = [
     { icon: "◈", text: `Dashboard: “${state.title}”` },
-    { icon: "⬡", text: `Stage: ${stage.label} (${STAGES.indexOf(stage) + 1} of 4)` },
+    { icon: "⬡", text: `Stage: ${stage.label} (${STAGES.indexOf(stage) + 1} of ${STAGES.length})` },
   ];
   if (sel) lines.push({ icon: "◎", text: `Selected: “${sel.title}” (${WIDGET_TYPES[sel.type].label})` });
   if (state.stage === "publish" || state.wizardStep > 1 || state.wizard.name)
     lines.push({ icon: "✦", text: `Publish wizard: step ${state.wizardStep} of 3${state.wizard.name ? ` (“${state.wizard.name}”)` : ""}` });
+  if (state.dataDraft && state.dataDraft.text && state.dataDraft.text.trim())
+    lines.push({ icon: "▤", text: "Pasted data waiting to be applied (not lost)" });
   if (calcs) lines.push({ icon: "∑", text: `Scratchpad: ${calcs} calculation${calcs > 1 ? "s" : ""}` });
   lines.push({ icon: "✎", text: changes.length ? `${changes.length} unsaved change${changes.length > 1 ? "s" : ""}: ${changes.slice(0, 3).join(", ")}${changes.length > 3 ? "…" : ""}` : "No unsaved changes" });
   if (state.scroll > 40) lines.push({ icon: "↕", text: "Scroll position will be restored" });
@@ -371,4 +376,39 @@ export function makeAway(local, cloud, base) {
   };
   if (cloud && base && cloud.version > base.version) away.changes = describeChanges(cloud.snap, base.snap);
   return away;
+}
+
+// ---------- the Data stage: turn pasted text into chart or table data ----------
+// Charts: one "label, number" pair per line.  Tables: the first line is the column names, then one row per line.
+export function parseData(type, text) {
+  const lines = String(text || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const cells = (l) => l.split(/\t|,|;/).map((c) => c.trim());
+  if (!lines.length) return { error: "Paste some data first." };
+  if (type === "bar" || type === "line") {
+    const labels = [];
+    const series = [];
+    let skipped = 0;
+    lines.forEach((l, i) => {
+      const [label, num] = cells(l);
+      const n = Number(String(num).replace(/[$%\s]/g, ""));
+      if (label && num !== undefined && num !== "" && Number.isFinite(n)) (labels.push(label), series.push(n));
+      else if (i > 0) skipped++; // the first line is allowed to be a header such as "Region, Sales"
+    });
+    if (!series.length) return { error: "Use one pair per line, like  North, 42" };
+    return { patch: { labels, series }, note: `${series.length} value${series.length > 1 ? "s" : ""} found${skipped ? `, ${skipped} line${skipped > 1 ? "s" : ""} skipped` : ""}` };
+  }
+  if (type === "table") {
+    const [head, ...rest] = lines.map(cells);
+    if (!head.length || !rest.length) return { error: "Use a first line of column names, then one row per line." };
+    const rows = rest.map((r) => head.map((_, i) => r[i] ?? ""));
+    return { patch: { columns: head, rows }, note: `${rows.length} row${rows.length > 1 ? "s" : ""} and ${head.length} column${head.length > 1 ? "s" : ""} found` };
+  }
+  return { error: "Choose a chart or a table." };
+}
+
+// What a VIEWER sees: always the owner's newest work, plus the viewer's own place and scratchpad.
+export function viewerView(cloud, local) {
+  const out = { ...cloud, updatedAt: local.updatedAt };
+  for (const k of [...NAV_KEYS, "scratch"]) out[k] = local[k];
+  return out;
 }

@@ -1,11 +1,11 @@
 // screens.jsx: the bigger pieces of the interface.
 import { STAGES, labelFor, previewValue, timeAgo } from "./state";
 
-// The "thread": the glowing line through the four stages. It is the signature of the design.
+// The "thread": the glowing line through the six stages. It is the signature of the design.
 export function ThreadNav({ stage, onGo }) {
   const idx = Math.max(0, STAGES.findIndex((s) => s.id === stage));
   return (
-    <nav className={`thread t-${stage}`} aria-label="Workflow stages" style={{ "--progress": idx / (STAGES.length - 1) }}>
+    <nav className={`thread t-${stage}`} aria-label="Workflow stages" style={{ "--progress": idx / (STAGES.length - 1), "--n": STAGES.length }}>
       <ol>
         {STAGES.map((s, i) => {
           const inner = (
@@ -73,7 +73,7 @@ export function WelcomeScreen({ found, lines, ws, onResume, onFresh }) {
       <p className="meta">Newest copy found on {found.from}, saved at {new Date(found.state.updatedAt || Date.now()).toLocaleTimeString()}.</p>
       <div className="actions">
         <button className="btn primary big" onClick={onResume}>Resume where I left off</button>
-        <button className="btn" onClick={onFresh}>Start fresh</button>
+        {onFresh && <button className="btn" onClick={onFresh}>Start fresh</button>}
       </div>
       <p className="meta">Workspace code <code>{ws}</code></p>
     </section>

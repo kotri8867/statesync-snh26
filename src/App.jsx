@@ -9,8 +9,10 @@ import {
   normalize,
   resolveConflicts,
   sameContent,
+  parseData,
   sameState,
   STAGES,
+  viewerView,
 } from "./state";
 import {
   baseKey,
@@ -27,7 +29,9 @@ import {
   subscribe,
   writeJSON,
 } from "./cloud";
+import { ACCESS_LABEL, accessFor, openAccess } from "./auth";
 import { addCheckpoint, loadHistory } from "./history";
+import { DataStage, ShareStage } from "./stages";
 import { WidgetCard } from "./widgets";
 import { AccessPanel, DemoPanel, HistoryPanel, Inspector, Scratchpad, SyncPanel, hueOf, initialsOf } from "./panels";
 import { CommandPalette } from "./palette";
@@ -85,8 +89,9 @@ function loadPrefs() {
   return { theme: "night", contrast: false, large: false, still: prefersStill, ...saved };
 }
 
-export default function App() {
-  const [ws, setWs] = useState(getWorkspace);
+export default function App({ user = null, initialWs, initialAccess = "guest", onSignOut, onWantAccount }) {
+  const [ws, setWs] = useState(() => initialWs || getWorkspace());
+  const [access, setAccess] = useState(initialAccess); // guest | owner | editor | viewer (decided by the database)
   const [phase, setPhase] = useState("loading"); // loading | welcome | conflict | app
   const [data, setData] = useState(initialState);
   const [found, setFound] = useState(null);
@@ -104,7 +109,7 @@ export default function App() {
   const [wsInput, setWsInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [crashNow, setCrashNow] = useState(false);
-  const [points, setPoints] = useState(() => loadHistory(getWorkspace()));
+  const [points, setPoints] = useState(() => loadHistory(initialWs || getWorkspace()));
   const [peers, setPeers] = useState([]);
   const [palette, setPalette] = useState(false);
   const presence = useRef(null);
@@ -123,7 +128,10 @@ export default function App() {
   const dirty = useRef(false); // "something changed that the cloud has not seen yet"
   const rev = useRef(0); // counts edits, so we never forget an edit made during a save
 
-  const can = data.role === "editor";
+  const accessRef = useRef(access);
+  accessRef.current = access;
+  // Guests: the demo role decides. Accounts: the database role decides (a viewer can never edit).
+  const can = access === "guest" ? data.role === "editor" : access !== "viewer";
 
   // ---------- small helpers ----------
   const log = useCallback((text, kind = "info") => setEvents((e) => [{ t: Date.now(), text, kind }, ...e].slice(0, 40)), []);
@@ -196,6 +204,12 @@ export default function App() {
         log(`Found work saved on ${cloud.device}`, "ok");
         return;
       }
+      if (accessRef.current === "viewer") {
+        setFound({ state: viewerView(cloud.snap, local), from: `the owner's workspace (saved on ${cloud.device})`, cloud, base: cloud.snap, away: makeAway(local, cloud, base) });
+        setPhase("welcome");
+        log("Opened as a viewer: showing the owner's newest work", "ok");
+        return;
+      }
       const result = merge3(local, cloud.snap, base?.snap);
       if (result.conflicts.length) {
         setConflict({ result, cloud, local });
@@ -247,6 +261,19 @@ export default function App() {
   // ---------- 2) syncing ----------
   // Another device saved something: merge it in, or ask the user if the same thing changed on both sides.
   function handleRemote(cloud, local) {
+    if (accessRef.current === "viewer") {
+      // viewers never conflict: they simply follow the owner's newest work
+      const next = viewerView(cloud.snap, local);
+      const changed = !sameContent(next, local);
+      setBase({ snap: cloud.snap, version: cloud.version });
+      setLastSync(Date.now());
+      setData(next);
+      if (changed) {
+        log(`Updated live from ${cloud.device}`, "ok");
+        say(`Updated live from ${cloud.device}`);
+      }
+      return;
+    }
     const base = readJSON(baseKey(ws));
     const result = merge3(local, cloud.snap, base?.snap, { keepLocalNav: true });
     if (result.conflicts.length) {
@@ -278,6 +305,10 @@ export default function App() {
       do {
         again.current = false;
         if (phaseRef.current !== "app" || !onlineRef.current) break;
+        if (accessRef.current === "viewer") {
+          setStatus("saved"); // viewers never save to the cloud
+          break;
+        }
         const snap = cur.current;
         const base = readJSON(baseKey(ws));
         if (!dirty.current && base && sameContent(snap, base.snap)) {
@@ -310,6 +341,17 @@ export default function App() {
   // Did another device save something new? (called by live updates, by a slow timer, and when you come back)
   async function checkRemote() {
     if (phaseRef.current !== "app" || !onlineRef.current || pushing.current) return;
+    if (accessRef.current === "editor" || accessRef.current === "viewer") {
+      const a = await accessFor(ws); // did the owner change my role?
+      if ((a === "editor" || a === "viewer") && a !== accessRef.current) {
+        setAccess(a);
+        say(a === "editor" ? "The owner made you an editor" : "The owner changed you to a viewer");
+        log(`Your role is now ${a}`, "info");
+      } else if (a === "private") {
+        say("The owner removed your access to this workspace");
+        log("Access removed by the owner", "warn");
+      }
+    }
     const cloud = await fetchCloud(ws);
     if (!cloud || phaseRef.current !== "app" || pushing.current) return;
     const base = readJSON(baseKey(ws));
@@ -560,10 +602,21 @@ export default function App() {
       say(onlineRef.current ? "Tablet-B made a change" : "Tablet-B made a change. You will see it when you go online.");
     } else say("Could not reach the cloud for the demo edit.");
   };
-  const switchWorkspace = (code) => {
-    setWorkspace(code);
+  const setDraft = (d) => edit(() => ({ dataDraft: d }));
+  const applyData = (id, widgetPatch) => {
+    const apply = (d) => ({ widgets: d.widgets.map((w) => (w.id === id ? { ...w, ...widgetPatch } : w)), dataDraft: { widgetId: id, text: "" }, selectedId: id });
+    checkpoint("Applied pasted data", { ...cur.current, ...apply(cur.current) }, true);
+    edit(apply);
+    say("Data applied to the widget");
+    log("Pasted data applied to a widget", "ok");
+  };
+  const switchWorkspace = async (code) => {
+    const a = await openAccess(code, !!user);
+    if (a === "private") return say(user ? "That workspace is private and could not be opened." : "That workspace is private. Sign in to open it.");
+    if (!user) setWorkspace(code);
     history.replaceState(null, "", location.pathname);
     setSimOffline(false);
+    setAccess(["owner", "editor", "viewer"].includes(a) ? a : "guest");
     setWs(code);
   };
   const newWorkspace = () => switchWorkspace(randomCode(6));
@@ -643,7 +696,7 @@ export default function App() {
   let body = null;
   if (phase === "loading") body = <p className="loading">Looking for your saved work...</p>;
   if (phase === "welcome")
-    body = <WelcomeScreen found={found} lines={describeResume(found.state, found.base)} ws={ws} onResume={resume} onFresh={startFresh} />;
+    body = <WelcomeScreen found={found} lines={describeResume(found.state, found.base)} ws={ws} onResume={resume} onFresh={access === "viewer" ? null : startFresh} />;
   if (phase === "conflict") body = <ConflictScreen conflict={conflict} choices={choices} setChoices={setChoices} onApply={applyConflict} />;
   if (phase === "app")
     body = (
@@ -668,6 +721,8 @@ export default function App() {
               {canvas(false)}
             </>
           )}
+          {data.stage === "data" && <DataStage data={data} can={can} onDraft={setDraft} onApply={applyData} />}
+          {data.stage === "share" && <ShareStage ws={ws} link={shareLink(ws)} access={access} user={user} onCopy={copyLink} onWantAccount={onWantAccount} />}
           {data.stage === "review" && (
             <>
               <section className="panel-block">
@@ -725,10 +780,10 @@ export default function App() {
             )}
             {data.tab === "history" && <HistoryPanel items={points} data={data} can={can} onSave={saveCheckpoint} onRestore={restore} />}
             {data.tab === "demo" && (
-              <DemoPanel simOffline={simOffline} onToggleOffline={toggleOffline} onOtherDevice={otherDevice} onCrash={() => setCrashNow(true)} onNewWorkspace={newWorkspace} busy={busy} />
+              <DemoPanel simOffline={simOffline} onToggleOffline={toggleOffline} onOtherDevice={otherDevice} onCrash={() => setCrashNow(true)} onNewWorkspace={newWorkspace} busy={busy} guest={!user} />
             )}
             {data.tab === "access" && (
-              <AccessPanel role={data.role} onRole={(r) => patch({ role: r })} prefs={prefs} onPrefs={(p) => setPrefs((x) => ({ ...x, ...p }))} />
+              <AccessPanel role={data.role} onRole={(r) => patch({ role: r })} prefs={prefs} onPrefs={(p) => setPrefs((x) => ({ ...x, ...p }))} access={access} user={user} ws={ws} onSignOut={onSignOut} onWantAccount={onWantAccount} />
             )}
           </div>
         </aside>
@@ -748,7 +803,7 @@ export default function App() {
         <div className="pills">
           <span className={`pill ${online ? "ok" : "bad"}`}><i className="dot" aria-hidden="true" />{online ? "Online" : "Offline"}</span>
           {phase === "app" && <span className={`pill ${status === "saved" ? "ok" : status === "error" ? "bad" : "warn"}`}>{statusLabel}</span>}
-          {phase === "app" && <span className="pill">{can ? "Editor" : "Viewer"}</span>}
+          {phase === "app" && <span className="pill role">{access === "guest" ? (can ? "Guest · editor" : "Guest · viewer") : ACCESS_LABEL[access]}</span>}
           {phase === "app" && others.length > 0 && (
             <span className="peers" role="group" aria-label={`${others.length} other device${others.length > 1 ? "s" : ""} here now`}>
               {others.slice(0, 4).map((p) => (
@@ -757,8 +812,13 @@ export default function App() {
               <span className="peers-text">{others.length} other device{others.length > 1 ? "s" : ""} here</span>
             </span>
           )}
-          {phase === "app" && <button className="btn small" onClick={() => setPalette(true)} aria-label="Open the command bar" title="Command bar (Ctrl+K)">Commands <kbd>Ctrl K</kbd></button>}
-          {phase === "app" && <button className="btn small" onClick={copyLink}>Share</button>}
+          {phase === "app" && <button className="btn small cmd" onClick={() => setPalette(true)} aria-label="Open the command bar" title="Command bar (Ctrl+K)">Commands <kbd>Ctrl K</kbd></button>}
+          {phase === "app" && <button className="btn small" onClick={() => go("share")}>Share</button>}
+          {phase === "app" && (
+            <button className="me-btn" onClick={() => patch({ tab: "access" })} aria-label={user ? `Account: ${user.email}` : "Guest. Open the account panel"} title={user ? user.email : "Guest. Click to sign in"}>
+              {user ? (user.email || "?").slice(0, 2).toUpperCase() : "G"}
+            </button>
+          )}
         </div>
       </header>
 
